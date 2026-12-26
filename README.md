@@ -8,6 +8,12 @@ CodeGuard AI is a local-first, full-stack repository security and verification t
 
 - [Overview](#overview)
 - [Architecture](#architecture)
+  - [Stage 1: User interface and authentication](#stage-1-user-interface-and-authentication)
+  - [Stage 2: Repository input and validation](#stage-2-repository-input-and-validation)
+  - [Stage 3: Repository processing and code parsing](#stage-3-repository-processing-and-code-parsing)
+  - [Stage 4: AI and static-analysis pipeline](#stage-4-ai-and-static-analysis-pipeline)
+  - [Stage 5: Verification engine](#stage-5-verification-engine)
+  - [Stage 6: Report generation and history](#stage-6-report-generation-and-history)
 - [Implemented features](#implemented-features)
 - [Technology stack](#technology-stack)
 - [Requirements](#requirements)
@@ -46,48 +52,233 @@ The original repository is not modified automatically.
 
 ## Architecture
 
-```text
-Developer / Browser
-        |
-        | Login, ZIP upload, or GitHub URL
-        v
-React 18 + Vite Frontend
-        |
-        | REST / JSON / multipart
-        v
-FastAPI Backend
-        |
-        +--> Authentication service
-        |    +--> PBKDF2-SHA256 passwords
-        |    +--> JWT access tokens
-        |    +--> Rotating refresh sessions
-        |    +--> Account lockout and password reset
-        |
-        +--> Repository processor
-        |    +--> ZIP validation and extraction
-        |    +--> Public GitHub shallow clone
-        |    +--> Language identification
-        |    +--> Unified source parsing
-        |
-        +--> Analysis agents
-        |    +--> Bug Detection
-        |    +--> Security Analysis
-        |    +--> Code Fixing
-        |    +--> Test Generation
-        |    +--> Optional GPT-4o-mini review
-        |
-        +--> Verification Engine
-        |    +--> Restricted Docker containers
-        |    +--> Original and modified pytest runs
-        |    +--> Result comparison
-        |
-        +--> Report and storage service
-             +--> JSON / Markdown / HTML reports
-             +--> Proposed patch JSON
-             +--> Generated pytest file
-             +--> SQLite history
-             +--> SQLite authentication database
+CodeGuard AI is a staged, local-first pipeline. A request begins in the React dashboard, passes through an authenticated FastAPI API, moves through repository intake and static analysis, and finishes with report generation and downloadable artifacts. The original repository remains read-only; proposed fixes are tested from a separate copy.
+
+```mermaid
+flowchart LR
+    U[Developer / browser] --> F[React 18 frontend]
+    F -->|HTTPS / REST| A[FastAPI API gateway]
+
+    subgraph Authentication["1. Authentication stage"]
+        A --> AS[Auth service]
+        AS --> AC[PBKDF2-SHA256 passwords]
+        AS --> JT[HS256 access JWT]
+        AS --> RS[Rotating refresh sessions]
+        AS --> AD[Account lockout and reset]
+        AC --> DB1[(auth.sqlite3)]
+        JT --> F
+        RS --> DB1
+        AD --> DB1
+    end
+
+    subgraph Intake["2. Repository input stage"]
+        A --> RP[Repository processor]
+        RP --> Z[ZIP validation and extraction]
+        RP --> G[GitHub metadata and shallow clone]
+        Z --> IN[Safe repository copy]
+        G --> IN
+    end
+
+    subgraph Processing["3. Repository processing stage"]
+        IN --> IP[Source discovery]
+        IP --> LI[Language identification]
+        LI --> CP[Code parser]
+        CP --> SYM[Symbol index]
+        CP --> PS[Python AST sources]
+        CP --> JS[Lexical source index]
+    end
+
+    subgraph Analysis["4. AI and static-analysis stage"]
+        PS --> BD[Bug detection agent]
+        PS --> SA[Security analysis agent]
+        IN --> TG[Test generation agent]
+        BD --> FD[(Finding set)]
+        SA --> FD
+        FD --> CF[Code-fixing agent]
+        FD --> LLM[Optional LLM review]
+        LLM -->|Refines existing findings| FD
+        CF --> MOD[Modified repository copy]
+        TG --> TEST[Generated pytest file]
+    end
+
+    subgraph Verification["5. Verification stage"]
+        IN --> VE[Verification engine]
+        MOD --> VE
+        TEST --> VE
+        VE --> DO[Docker sandbox]
+        DO --> PY[Pytest]
+        PY --> CMP[Original vs modified comparison]
+    </subgraph
+
+    subgraph Outputs["6. Reporting and history stage"]
+        FD --> RG[Report generator]
+        CF --> RG
+        TG --> RG
+        CMP --> RG
+        RG --> JSON[JSON report]
+        RG --> MD[Markdown report]
+        RG --> HTML[HTML report]
+        RG --> PATCH[Proposed-patch JSON]
+        RG --> DB2[(history.sqlite3)]
+        JSON --> F
+        MD --> F
+        HTML --> F
+        PATCH --> F
+        TEST --> F
+        DB2 --> F
+    end
+
+    F --> U
 ```
+
+### Stage 1: User interface and authentication
+
+**Substage 1.1 - Browser dashboard**
+
+- The React 18 application provides account registration/login, ZIP upload, public GitHub submission, GitHub metadata preview, analysis history, finding review, verification logs, and report downloads.
+- The frontend stores short-lived access tokens and refresh tokens in browser local storage.
+- `src/services/api.js` adds bearer credentials to protected requests and automatically rotates the refresh token when an access token returns `401`.
+
+**Substage 1.2 - API boundary**
+
+- FastAPI receives REST, JSON, and multipart requests and applies request-context middleware, rate limiting, CORS policy, Pydantic request validation, and authentication dependency checks.
+- Health and readiness endpoints provide liveness and data-directory readiness; protected analysis and report endpoints are owned by the authenticated user.
+- The result is returned synchronously to the browser because repository analysis, report generation, and optional verification run as one backend request.
+
+**Substage 1.3 - Identity and sessions**
+
+- Passwords are salted and hashed with PBKDF2-SHA256 using 200,000 iterations.
+- HS256 JWT access tokens identify the current user and expire after the configured access-token lifetime.
+- Refresh tokens are random opaque values whose hashes are stored in SQLite. Refresh performs one-time session rotation.
+- Account lockout, password reset, password change, disabled-account checks, and token-version revocation are handled by `auth_service.py`.
+- `auth.sqlite3` stores users, refresh sessions, and password-reset tokens.
+
+**Interconnection:** The frontend obtains tokens from the authentication API, sends the access token to the API gateway, and uses the refresh endpoint to renew expired sessions. The authenticated `user_id` is propagated to history storage so reports can only be read by their owner.
+
+### Stage 2: Repository input and validation
+
+**Substage 2.1 - ZIP upload**
+
+- The frontend sends the `.zip` file as multipart form data.
+- The API enforces the filename suffix and maximum upload size, then writes the archive to the analysis-specific temporary workspace.
+- `extract_zip()` rejects unsafe paths, traversal, absolute and Windows-drive paths, symbolic links, null bytes, file-count limits, and the 200 MiB expanded-size limit.
+- Supported source files larger than 1 MiB are rejected; regular extracted files are copied to the repository workspace.
+
+**Substage 2.2 - Public GitHub repository**
+
+- The API validates an HTTPS `github.com/owner/repository` URL and rejects credentials, queries, fragments, private-host targets, and nonstandard ports.
+- GitHub REST metadata is retrieved for preview information such as owner, name, visibility, primary language, description, and default branch.
+- `git clone --depth 1` creates a shallow copy of the public repository. Private repositories and branch-specific URLs are not supported.
+
+**Substage 2.3 - Analysis workspace**
+
+- Each submission receives a UUID and workspace under `data/analyses/<analysis-id>`.
+- The ZIP archive is removed after extraction. GitHub and ZIP repositories are then passed through the same inspection pipeline.
+- No original repository is modified by analysis or fixing.
+
+**Interconnection:** Both input paths converge into a common `source` directory and call `_analyze()`, which ensures that ZIP and GitHub repositories receive identical parsing, agent, verification, and reporting behavior.
+
+### Stage 3: Repository processing and code parsing
+
+**Substage 3.1 - File discovery**
+
+- `inspect_repository()` walks the repository while excluding `.git`, dependency directories, virtual environments, build output, caches, and hidden directories.
+- It identifies supported extensions, skips symlinks and oversized files, counts source files and languages, and enforces the configured source-file limit.
+- Python and Java source are separated for specialized rules; all supported source is retained for symbol discovery.
+
+**Substage 3.2 - Structural and lexical parsing**
+
+- Python uses the standard-library `ast` module to identify functions, async functions, classes, and imports.
+- Java, JavaScript/JSX, TypeScript/TSX, Go, Rust, C/C++, C#, Ruby, PHP, Swift, and Kotlin use language-specific regular-expression parsers.
+- The parser extracts imports, classes/types, interfaces/enums/records/actors where applicable, and function/method declarations.
+- Parsed symbols are stored in the report and capped at 1,000 entries.
+
+**Substage 3.3 - Source context**
+
+- For each file, the processor retains a UTF-8 text source map and a relative repository path.
+- These values are used to attach findings to exact files and lines, construct LLM review context, generate tests, and locate proposed fixes.
+
+**Interconnection:** Repository inspection creates the shared inputs for all subsequent agents: `python_sources`, `java_sources`, `source_files`, `files`, `languages`, and `symbols`.
+
+### Stage 4: AI and static-analysis pipeline
+
+**Substage 4.1 - Bug detection**
+
+- The Python bug agent parses source with `ast` and identifies literal or possible division by zero and empty or `pass`-only exception handlers.
+- Each result becomes a Pydantic `Finding` containing a stable ID, category, severity, line, source line, explanation, suggestion, and confidence.
+
+**Substage 4.2 - Security analysis**
+
+- The Python security agent statically detects `eval()`, hardcoded credential-like assignments, common secret/token patterns, dynamically constructed SQL, and `shell=True` subprocess calls.
+- The Java agent applies regex checks for dynamic evaluation and credential-like string assignments.
+- These agents cover Python and Java specifically; other detected languages are indexed and reported but do not receive equivalent rule-based findings.
+
+**Substage 4.3 - Optional LLM review**
+
+- If `OPENAI_API_KEY` is configured, the LLM review stage sends at most the first 20 findings and nearby source context to an OpenAI-compatible chat-completions endpoint.
+- The default model is `gpt-4o-mini`; `CODEGUARD_LLM_MODEL` and `CODEGUARD_LLM_BASE_URL` can override the model or endpoint.
+- The model receives strict instructions to return JSON only, review existing findings, and not invent findings.
+- A review can refine the message, fix suggestion, or confidence, but findings marked as likely invalid are left in the original static result set.
+
+**Substage 4.4 - Test generation**
+
+- The test-generation agent scans Python functions and async functions.
+- It generates declaration smoke tests for unknown behavior and inferred behavior tests for constant returns, parameter names, annotations, defaults, and simple arithmetic expressions.
+- It creates a separate `test_codeguard_generated.py` under the analysis report directory.
+- The repository source and existing test suite are not rewritten by this stage.
+
+**Substage 4.5 - Code fixing**
+
+- The code-fixing agent copies the original repository to `modified-repository`.
+- It applies deterministic fixes for supported division, `eval()`, subprocess shell mode, Python credentials, empty exception handlers, Java credentials, and Java dynamic evaluation cases.
+- Unsafe or context-dependent findings remain `manual`; dynamic SQL is not rewritten; unsupported files and ambiguous changes become `skipped` or `manual`.
+- Proposed patch records are written to `proposed-patches.json` with original text, suggested text/status, and review-required metadata.
+
+**Interconnection:** Static findings and optional LLM review share the same `Finding` objects. Test generation reads repository Python sources independently, while code fixing reads the same findings and writes only to the modified copy. The original, modified copy, findings, and generated tests feed the verification and report stages.
+
+### Stage 5: Verification engine
+
+**Substage 5.1 - Docker readiness**
+
+- The verification engine checks for Docker, the Docker daemon, and the configured local runner image.
+- The default runner is `codeguard-python-runner:3.12`, built from `backend/verification/Dockerfile` with a Python 3.12 slim image and pytest.
+- If Docker or the image is unavailable, the report is completed with verification status `unavailable` rather than aborting static analysis.
+
+**Substage 5.2 - Restricted test execution**
+
+- Original and modified repositories are mounted read-only at `/workspace`.
+- Generated tests are mounted read-only at `/generated-tests`.
+- Containers use no network, a read-only root filesystem, dropped Linux capabilities, no-new-privileges, a 64-process limit, 256 MiB memory, one CPU, and a 64 MiB `/tmp` mount.
+- pytest runs with plugin autoload disabled and a timeout controlled by `CODEGUARD_ANALYSIS_TIMEOUT`.
+- Output is captured and bounded to prevent oversized Docker logs.
+
+**Substage 5.3 - Result parsing and comparison**
+
+- The engine records exit code, duration, timeout, stdout, stderr, pass/fail/error/skip counts, xfail/xpass/deselection counts, and status.
+- It runs pytest against both repositories when a modified copy exists.
+- A comparison reports passed, failed, and error deltas plus whether the exit code changed.
+
+**Interconnection:** The verification stage does not decide or apply fixes. It verifies the modified copy created by the code-fixing agent and returns a machine-readable comparison to the report generator.
+
+### Stage 6: Report generation and history
+
+**Substage 6.1 - Report assembly**
+
+- `_analyze()` combines repository metadata, language counts, symbols, findings, LLM review metadata, test ideas, code-fix records, and verification results into one report object.
+- `report_generator.py` serializes the report as JSON and renders Markdown and HTML versions.
+
+**Substage 6.2 - Downloadable artifacts**
+
+- The API exposes the JSON, Markdown, HTML, generated pytest, and proposed-patch artifacts.
+- Download endpoints re-check analysis ownership and return the files through authenticated FastAPI routes.
+
+**Substage 6.3 - Persistent history**
+
+- The complete report is stored in `history.sqlite3`, associated with the authenticated `owner_id`.
+- The history endpoint returns a bounded list of summaries, while the result endpoint returns the complete report.
+- Analysis files, SQLite databases, and generated artifacts share `CODEGUARD_DATA_DIR`, by default `../data` relative to the backend working directory.
+
+**Interconnection:** Report generation is the final convergence point. It receives static findings and source metadata from repository processing, test ideas from test generation, proposed changes from the fixing agent, and execution details from Docker verification. The frontend reads this report and exposes it through dashboard views and authenticated downloads.
 
 ## Implemented features
 
