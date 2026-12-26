@@ -108,7 +108,7 @@ flowchart LR
         VE --> DO[Docker sandbox]
         DO --> PY[Pytest]
         PY --> CMP[Original vs modified comparison]
-    </subgraph
+    end
 
     subgraph Outputs["6. Reporting and history stage"]
         FD --> RG[Report generator]
